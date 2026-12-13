@@ -6,6 +6,7 @@
 #define _GNU_SOURCE             /* sched_getaffinity on Linux */
 #define __APPLE_USE_RFC_3542    /* IPV6_RECVPKTINFO on macOS */
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -8631,9 +8632,11 @@ int iris_process_spawn(const Slice *argv, int64_t argc, const int *keep, int64_t
 
 /* ---------------------------------------------------------------- passwords (crypt)
 
-   crypt_r from libcrypt, loaded with dlopen, checks a password against a
-   hash in the format of /etc/shadow ($6$... and the rest). The runtime
-   doesn't link libcrypt otherwise. */
+   A crypt function checks a password against a hash in the format of
+   /etc/shadow ($6$... and the rest). On Linux it is crypt_r from libcrypt,
+   loaded with dlopen, because the runtime doesn't link libcrypt otherwise.
+   On macOS the runtime hashes the $1$, $5$ and $6$ formats itself, far
+   down in this file, because macOS's libcrypt hashes DES only. */
 
 #include <dlfcn.h>
 void iris_wipe(void *p, int64_t n);
@@ -8648,14 +8651,24 @@ struct cryptData {               /* the start of struct crypt_data */
 
 static char *(*cryptFn)(const char *, const char *, struct cryptData *);
 static int cryptTried;
+#ifdef __APPLE__
+static char *cryptApple(const char *key, const char *setting, struct cryptData *d);
+static bool cryptSelfTest(void);
+#endif
 
 static bool cryptReady(void) {
     if (!cryptTried) {
         cryptTried = 1;
+#ifdef __APPLE__
+        /* macOS's libcrypt hashes DES only and has no crypt_r; the
+           runtime hashes $1$, $5$ and $6$ itself, below */
+        cryptFn = cryptSelfTest() ? cryptApple : NULL;
+#else
         void *lib = dlopen("libcrypt.so.2", RTLD_NOW);
         if (!lib) lib = dlopen("libcrypt.so.1", RTLD_NOW);
         if (!lib) lib = dlopen("libcrypt.so", RTLD_NOW);
         if (lib) *(void **)&cryptFn = dlsym(lib, "crypt_r");
+#endif
     }
     return cryptFn != NULL;
 }
@@ -18767,6 +18780,299 @@ void iris_sha1(const char *data, int64_t len, unsigned char *out) {
         out[i * 4 + 3] = (unsigned char)h[i];
     }
 }
+
+#ifdef __APPLE__
+/* ----------------------------------------------------- crypt hashes for macOS
+
+   macOS's libcrypt hashes DES only and has no crypt_r. The runtime hashes
+   the $1$, $5$ and $6$ formats itself, the way glibc's libcrypt does, so
+   std/shadow works the same on both. The algorithms are the reference
+   ones (Drepper's SHA-crypt and MD5-crypt), so the hashes match Linux's.
+   An unknown prefix gives NULL, which the callers map to -1. A self test
+   of the three hashes runs once, in cryptReady. */
+
+static const char cryptB64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static char *cryptTo64(char *s, unsigned u, int n) {
+    while (--n >= 0) {
+        *s++ = cryptB64[u % 64];
+        u /= 64;
+    }
+    return s;
+}
+
+/* n bytes of the repeated message digest, as the loops want it */
+static void cryptHashMd(Sha512 *s, unsigned n, const unsigned char md[64]) {
+    for (; n > 64; n -= 64) sha512Add(s, md, 64);
+    sha512Add(s, md, n);
+}
+
+static void cryptHashMd32(Sha256 *s, unsigned n, const unsigned char md[32]) {
+    for (; n > 32; n -= 32) shaAdd(s, md, 32);
+    shaAdd(s, md, n);
+}
+
+/* $5$ sha256 crypt. The setting gives the rounds and the salt; the
+   closing $ of the salt is optional. */
+static char *cryptSha256(const char *key, size_t klen, const char *setting, char *output) {
+    unsigned r = 5000;
+    char rounds[20] = "";
+    const char *salt = setting + 3;
+    unsigned char md[32], kmd[32], smd[32];
+    Sha256 s;
+
+    if (klen > 256) return NULL;
+    if (strncmp(salt, "rounds=", 7) == 0) {
+        salt += 7;
+        if (salt[0] < '0' || salt[0] > '9') return NULL;
+        char *end;
+        unsigned long u = strtoul(salt, &end, 10);
+        if (*end != '$') return NULL;
+        salt = end + 1;
+        if (u < 1000) {
+            r = 1000;
+        } else if (u > 999999999) {
+            return NULL;
+        } else {
+            r = (unsigned)u;
+        }
+        snprintf(rounds, sizeof rounds, "rounds=%u$", r);
+    }
+    size_t slen = 0;
+    while (slen < 16 && salt[slen] && salt[slen] != '$') {
+        if (salt[slen] == '\n' || salt[slen] == ':') return NULL;
+        slen++;
+    }
+
+    /* B = sha(key salt key) */
+    shaInit(&s);
+    shaAdd(&s, (const unsigned char *)key, klen);
+    shaAdd(&s, (const unsigned char *)salt, slen);
+    shaAdd(&s, (const unsigned char *)key, klen);
+    shaEnd(&s, md);
+
+    /* A = sha(key salt, then key worth of B, then key and B by the
+       bits of klen) */
+    shaInit(&s);
+    shaAdd(&s, (const unsigned char *)key, klen);
+    shaAdd(&s, (const unsigned char *)salt, slen);
+    cryptHashMd32(&s, (unsigned)klen, md);
+    for (size_t i = klen; i > 0; i >>= 1) {
+        if (i & 1) shaAdd(&s, md, sizeof md);
+        else shaAdd(&s, (const unsigned char *)key, klen);
+    }
+    shaEnd(&s, md);
+
+    /* DP = sha(key repeated klen times), DS = sha(salt repeated) */
+    shaInit(&s);
+    for (size_t i = 0; i < klen; i++) shaAdd(&s, (const unsigned char *)key, klen);
+    shaEnd(&s, kmd);
+    shaInit(&s);
+    for (unsigned i = 0; i < 16 + md[0]; i++) shaAdd(&s, (const unsigned char *)salt, slen);
+    shaEnd(&s, smd);
+
+    /* the rounds */
+    for (unsigned i = 0; i < r; i++) {
+        shaInit(&s);
+        if (i % 2) cryptHashMd32(&s, (unsigned)klen, kmd);
+        else shaAdd(&s, md, sizeof md);
+        if (i % 3) shaAdd(&s, smd, slen);
+        if (i % 7) cryptHashMd32(&s, (unsigned)klen, kmd);
+        if (i % 2) shaAdd(&s, md, sizeof md);
+        else cryptHashMd32(&s, (unsigned)klen, kmd);
+        shaEnd(&s, md);
+    }
+
+    char *p = output;
+    p += snprintf(p, 200, "$5$%s%.*s$", rounds, (int)slen, salt);
+    static const unsigned char perm[][3] = {
+        0, 10, 20, 21, 1, 11, 12, 22, 2, 3, 13, 23, 24, 4, 14,
+        15, 25, 5, 6, 16, 26, 27, 7, 17, 18, 28, 8, 9, 19, 29};
+    for (int i = 0; i < 10; i++) {
+        p = cryptTo64(p, ((unsigned)md[perm[i][0]] << 16) | ((unsigned)md[perm[i][1]] << 8) | md[perm[i][2]], 4);
+    }
+    p = cryptTo64(p, ((unsigned)md[31] << 8) | md[30], 3);
+    *p = 0;
+    return output;
+}
+
+/* $6$ sha512 crypt, as cryptSha256 above */
+static char *cryptSha512(const char *key, size_t klen, const char *setting, char *output) {
+    unsigned r = 5000;
+    char rounds[20] = "";
+    const char *salt = setting + 3;
+    unsigned char md[64], kmd[64], smd[64];
+    Sha512 s;
+
+    if (klen > 256) return NULL;
+    if (strncmp(salt, "rounds=", 7) == 0) {
+        salt += 7;
+        if (salt[0] < '0' || salt[0] > '9') return NULL;
+        char *end;
+        unsigned long u = strtoul(salt, &end, 10);
+        if (*end != '$') return NULL;
+        salt = end + 1;
+        if (u < 1000) {
+            r = 1000;
+        } else if (u > 999999999) {
+            return NULL;
+        } else {
+            r = (unsigned)u;
+        }
+        snprintf(rounds, sizeof rounds, "rounds=%u$", r);
+    }
+    size_t slen = 0;
+    while (slen < 16 && salt[slen] && salt[slen] != '$') {
+        if (salt[slen] == '\n' || salt[slen] == ':') return NULL;
+        slen++;
+    }
+
+    sha512Init(&s);
+    sha512Add(&s, (const unsigned char *)key, klen);
+    sha512Add(&s, (const unsigned char *)salt, slen);
+    sha512Add(&s, (const unsigned char *)key, klen);
+    sha512End(&s, md);
+
+    sha512Init(&s);
+    sha512Add(&s, (const unsigned char *)key, klen);
+    sha512Add(&s, (const unsigned char *)salt, slen);
+    cryptHashMd(&s, (unsigned)klen, md);
+    for (size_t i = klen; i > 0; i >>= 1) {
+        if (i & 1) sha512Add(&s, md, sizeof md);
+        else sha512Add(&s, (const unsigned char *)key, klen);
+    }
+    sha512End(&s, md);
+
+    sha512Init(&s);
+    for (size_t i = 0; i < klen; i++) sha512Add(&s, (const unsigned char *)key, klen);
+    sha512End(&s, kmd);
+    sha512Init(&s);
+    for (unsigned i = 0; i < 16 + md[0]; i++) sha512Add(&s, (const unsigned char *)salt, slen);
+    sha512End(&s, smd);
+
+    for (unsigned i = 0; i < r; i++) {
+        sha512Init(&s);
+        if (i % 2) cryptHashMd(&s, (unsigned)klen, kmd);
+        else sha512Add(&s, md, sizeof md);
+        if (i % 3) sha512Add(&s, smd, slen);
+        if (i % 7) cryptHashMd(&s, (unsigned)klen, kmd);
+        if (i % 2) sha512Add(&s, md, sizeof md);
+        else cryptHashMd(&s, (unsigned)klen, kmd);
+        sha512End(&s, md);
+    }
+
+    char *p = output;
+    p += snprintf(p, 200, "$6$%s%.*s$", rounds, (int)slen, salt);
+    static const unsigned char perm[][3] = {
+        0, 21, 42, 22, 43, 1, 44, 2, 23, 3, 24, 45, 25, 46, 4,
+        47, 5, 26, 6, 27, 48, 28, 49, 7, 50, 8, 29, 9, 30, 51,
+        31, 52, 10, 53, 11, 32, 12, 33, 54, 34, 55, 13, 56, 14, 35,
+        15, 36, 57, 37, 58, 16, 59, 17, 38, 18, 39, 60, 40, 61, 19,
+        62, 20, 41};
+    for (int i = 0; i < 21; i++) {
+        p = cryptTo64(p, ((unsigned)md[perm[i][0]] << 16) | ((unsigned)md[perm[i][1]] << 8) | md[perm[i][2]], 4);
+    }
+    p = cryptTo64(p, md[63], 2);
+    *p = 0;
+    return output;
+}
+
+/* $1$ md5 crypt. One md5 covers each hash's input, so each input goes
+   into one buffer. */
+static char *cryptMd5(const char *key, size_t klen, const char *setting, char *output) {
+    unsigned char md[16];
+    size_t slen = 0;
+    if (klen > 256) return NULL;
+    while (slen < 8 && setting[3 + slen] && setting[3 + slen] != '$') slen++;
+
+    /* the rounds phase needs room for two digests, the salt and the key;
+       the magic phase needs two keys, the setting and the digest */
+    unsigned char *buf = malloc(4 * klen + 2 * slen + 48);
+    if (!buf) outOfMemory();
+
+    /* B = md5(key salt key) */
+    memcpy(buf, key, klen);
+    memcpy(buf + klen, setting + 3, slen);
+    memcpy(buf + klen + slen, key, klen);
+    iris_md5((const char *)buf, (int64_t)(2 * klen + slen), md);
+
+    /* the magic input: key, the setting as it is, key worth of B, then
+       one byte of B (its first byte forced to zero) or of the key by the
+       bits of klen */
+    size_t n = 0;
+    memcpy(buf + n, key, klen);
+    n += klen;
+    memcpy(buf + n, setting, 3 + slen);
+    n += 3 + slen;
+    for (size_t i = 0; i < klen; i++) buf[n + i] = md[i & 15];
+    n += klen;
+    for (size_t i = klen; i > 0; i >>= 1) {
+        buf[n++] = (i & 1) ? 0 : (unsigned char)key[0];
+    }
+    iris_md5((const char *)buf, (int64_t)n, md);
+
+    /* the 1000 rounds, over the pieces of md5 */
+    for (unsigned i = 0; i < 1000; i++) {
+        size_t m = 0;
+        if (i % 2) { memcpy(buf + m, key, klen); m += klen; }
+        else { memcpy(buf + m, md, 16); m += 16; }
+        if (i % 3) { memcpy(buf + m, setting + 3, slen); m += slen; }
+        if (i % 7) { memcpy(buf + m, key, klen); m += klen; }
+        if (i % 2) { memcpy(buf + m, md, 16); m += 16; }
+        else { memcpy(buf + m, key, klen); m += klen; }
+        iris_md5((const char *)buf, (int64_t)m, md);
+    }
+
+    /* output is $1$salt$hash */
+    char *p = output;
+    memcpy(p, setting, 3 + slen);
+    p += 3 + slen;
+    *p++ = '$';
+    static const unsigned char perm[][3] = {0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 4, 10, 5};
+    for (int i = 0; i < 5; i++) {
+        p = cryptTo64(p, ((unsigned)md[perm[i][0]] << 16) | ((unsigned)md[perm[i][1]] << 8) | md[perm[i][2]], 4);
+    }
+    p = cryptTo64(p, md[11], 2);
+    *p = 0;
+    free(buf);
+    return output;
+}
+
+/* The hash the setting names, or NULL. */
+static char *cryptBsd(const char *key, size_t klen, const char *setting, char *output) {
+    if (setting[0] != '$') return NULL;
+    if (setting[1] == '6' && setting[2] == '$') return cryptSha512(key, klen, setting, output);
+    if (setting[1] == '5' && setting[2] == '$') return cryptSha256(key, klen, setting, output);
+    if (setting[1] == '1' && setting[2] == '$') return cryptMd5(key, klen, setting, output);
+    return NULL;
+}
+
+/* The reference hashes of the three formats: a port that gets one of
+   them wrong stops the runtime from using any. */
+static bool cryptSelfTest(void) {
+    static const char key[] = "Xy01@#\x01\x02\x80\x7f\xff\r\n\x81\t !";
+    size_t klen = sizeof key - 1;
+    char out[256];
+    if (!cryptSha512(key, klen, "$6$rounds=1234$abc0123456789$", out)
+        || strcmp(out, "$6$rounds=1234$abc0123456789$BCpt8zLrc/RcyuXmCDOE1ALqMXB2MH6n1g891HhFj8.w7LxGv.FTkqq6Vxc/km3Y0jE0j24jY5PIv/oOu6reg1")) {
+        return false;
+    }
+    if (!cryptSha256(key, klen, "$5$rounds=1234$abc0123456789$", out)
+        || strcmp(out, "$5$rounds=1234$abc0123456789$3VfDjPt05VHFn47C/ojFZ6KRPYrOjj1lLbH.dkF3bZ6")) {
+        return false;
+    }
+    if (!cryptMd5(key, klen, "$1$abcd0123$", out) || strcmp(out, "$1$abcd0123$9Qcg8DyviekV3tDGMZynJ1")) {
+        return false;
+    }
+    return true;
+}
+
+/* As cryptFn on macOS: the setting and the output live in the data the
+   callers already have. */
+static char *cryptApple(const char *key, const char *setting, struct cryptData *d) {
+    return cryptBsd(key, strlen(key), setting, d->out);
+}
+#endif
 
 /* ---------------------------------------------------------------- compress
 

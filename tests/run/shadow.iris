@@ -1,8 +1,8 @@
 // expect: sha512 right: true, wrong: false
 // expect: made hash checks: true, differs from another salt: true
+// expect: md5 crypt: true
+// expect: sha256 crypt: true
 // expect: checkLogin needs a hash to read: true
-
-// os: linux
 
 import shadow
 
@@ -13,6 +13,13 @@ import shadow
     scoped made := try shadow.crypt("my secret", "$6$0123456789abcdef")
     scoped other := try shadow.crypt("my secret", "$6$fedcba9876543210")
     print("made hash checks: {try shadow.check("my secret", made)}, differs from another salt: {made != other}")
+
+    // the $1$ and $5$ formats give the reference hash, so a port of the
+    // algorithms that gets one wrong shows here
+    scoped m1 := try shadow.crypt("password", "$1$abcd0123")
+    print("md5 crypt: {m1 == "$1$abcd0123$U.n6Jj1fRNp16L12zcPVi."}")
+    scoped m5 := try shadow.crypt("password", "$5$abc0123456789")
+    print("sha256 crypt: {try shadow.check("password", m5)}")
 
     // checkLogin either finds no such user, or can't read /etc/shadow,
     // depending on whether the test runs as root; both are errors here

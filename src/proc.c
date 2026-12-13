@@ -48,13 +48,22 @@ int runCommandStarted(char **argv, const char *outPath, const char *errPath, voi
         while (read(fds[0], &c, 1) > 0) {
         }
         close(fds[0]);
+#ifdef __APPLE__
+        /* macOS kills the child with SIGKILL when the program file is
+         * unlinked while the kernel still loads it, so started() waits
+         * for the child to end first */
+#else
         started(arg);
+#endif
     }
     int status;
     if (waitpid(pid, &status, 0) < 0) {
         perror("iris: waitpid");
         return 1;
     }
+#ifdef __APPLE__
+    if (started) started(arg);
+#endif
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     }

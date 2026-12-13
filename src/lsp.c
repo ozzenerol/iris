@@ -12,6 +12,7 @@
  * hang then costs one reply, never the server. */
 
 #define _XOPEN_SOURCE 700         /* realpath, strndup */
+#define _DARWIN_C_SOURCE          /* CMSG_SPACE and st_mtimespec on macOS */
 #include "iris.h"
 
 #include <ctype.h>
@@ -322,6 +323,8 @@ static void closeDoc(const char *uri) {
     docsGen++;
 }
 
+static void projectRoot(const char *path, char *root, size_t size);
+
 /* Paths are compared without "./" parts. */
 static bool samePath(const char *a, const char *b) {
     char ra[4096], rb[4096];
@@ -603,8 +606,25 @@ static char *fileUri(const char *path) {
         free(copy);
         return u;
     }
-    char full[4096];
-    return uriOf(realpath(path, full) ? full : path);
+    /* A file of the project of an open document: the analysis finds the
+     * files by realpath, which on macOS turns /var into /private/var, so
+     * its path can have another shape than the document's. Name the file
+     * as the document's root names it, so one answer holds one shape. */
+    for (int i = 0; i < ndocs; i++) {
+        char root[4096];
+        projectRoot(docs[i].path, root, sizeof root);
+        if (!root[0]) continue;
+        char rroot[4096];
+        if (!realpath(root, rroot)) continue;
+        size_t n = strlen(rroot);
+        if (strncmp(path, rroot, n) != 0 || (path[n] != 0 && path[n] != '/')) continue;
+        StrBuf b = {0};
+        sbPuts(&b, root);
+        sbPuts(&b, path + n);
+        sbPutc(&b, 0);
+        return uriOf(b.buf);
+    }
+    return uriOf(path);
 }
 
 /* The names the compiler knows itself have no file. builtin.iris in the

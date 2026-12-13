@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Builds Iris and runs the tests, normal and ASan, on the LXC container (root@192.168.1.152).
-# The Mac and its Docker are no longer used.
-# Usage: tools/test-platforms.sh
+# Builds Iris and runs the tests, normal and ASan:
+#   linux-x86_64   the LXC container (root@192.168.1.152)
+#   macos-arm64    this Mac, where the tests run as they are
+# Usage: tools/test-platforms.sh [platform...]   (default: both)
 set -uo pipefail
 LXC="${IRIS_LXC:-root@192.168.1.152}"
 cd "$(dirname "$0")/.."
-platforms=(linux-x86_64)
+platforms=("$@")
+[ $# -eq 0 ] && platforms=(linux-x86_64 macos-arm64)
 id="iris-test-$$"
 logdir="${TMPDIR:-/tmp}/$id"
 mkdir -p "$logdir"
@@ -30,6 +32,10 @@ run() {
         case "$l" in *"got the LXC"*) echo "$l" >&3 ;; esac
         printf '%s\n' "$l"
       done >&2) ;;
+  macos-arm64)
+    # this Mac runs the tests itself
+    bundle | (cd "$(dirname "$0")/.." && rm -rf "/tmp/$id-mac" && mkdir -p "/tmp/$id-mac" && cd "/tmp/$id-mac" && tar -xzf - &&
+      { $steps; }; rc=$?; rm -rf "/tmp/$id-mac"; exit $rc) ;;
   *) echo "unknown platform $1"; return 2 ;;
   esac
 }
